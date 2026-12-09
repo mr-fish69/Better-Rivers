@@ -248,8 +248,13 @@ public class RiverLayersLayerExporter
     // How far around each exported tile (in blocks) the river is analysed.
     // Must be larger than the distance over which one part of the river
     // affects the bed of another; if you see a straight step across the
-    // river at a tile edge (multiples of 128), raise it.
-    private static final int WORK_MARGIN = 480;
+    // river at a tile edge (multiples of 128), raise it. Every tile works on
+    // (128 + 2 x margin) squared columns, so the time and memory of an
+    // export grow quickly with it: 64 is fastest, 480 matches tile edges
+    // best. It can be set with -Driverlayers.workMargin=N in the
+    // .vmoptions file.
+    private static final int WORK_MARGIN = Math.max(32, Math.min(1024,
+            Integer.getInteger("riverlayers.workMargin", 256)));
     /** How far, and how coarsely, the river's level is worked out beyond a tile. */
     private static final int CUT_FAR_MARGIN = 1024;
     private static final int CUT_FAR_STRIDE = 4;
@@ -1572,6 +1577,59 @@ public class RiverLayersLayerExporter
             Rectangle exportedArea,
             MinecraftWorld minecraftWorld) {
 
+        long start = System.nanoTime();
+
+        try {
+            return carveTiming(area, exportedArea, minecraftWorld);
+        } finally {
+            logTiming("carve", exportedArea, start);
+        }
+    }
+
+    @Override
+    public List<Fixup> addFeatures(
+            Rectangle area,
+            Rectangle exportedArea,
+            MinecraftWorld minecraftWorld) {
+
+        long start = System.nanoTime();
+
+        try {
+            return addFeaturesTiming(area, exportedArea, minecraftWorld);
+        } finally {
+            logTiming("addFeatures", exportedArea, start);
+        }
+    }
+
+    private static final boolean TIMING_LOG =
+            !Boolean.getBoolean("riverlayers.noTiming");
+
+    /** One line for each tile with the time it took, in riverlayers-timing.txt in the user's home folder. */
+    private static synchronized void logTiming(String what,
+            Rectangle exportedArea, long start) {
+
+        if (!TIMING_LOG) {
+            return;
+        }
+
+        try (java.io.FileWriter out = new java.io.FileWriter(
+                new java.io.File(System.getProperty("user.home"),
+                        "riverlayers-timing.txt"), true)) {
+            out.write(java.time.LocalTime.now() + " " + what + " "
+                    + exportedArea.x + "," + exportedArea.y + " "
+                    + exportedArea.width + "x" + exportedArea.height + " "
+                    + (System.nanoTime() - start) / 1000000 + " ms thread "
+                    + Thread.currentThread().getName() + System.lineSeparator());
+        } catch (java.io.IOException | RuntimeException e) {
+            // Timing is only a help; never stops an export.
+        }
+    }
+
+    private List<Fixup> carveTiming(
+            Rectangle area,
+            Rectangle exportedArea,
+            MinecraftWorld minecraftWorld) {
+
         // WorldPainter exports the map one tile at a time, and only gives us
         // a small margin around each tile. The riverbed depends on the shape
         // of the river a long way around each block (bank distances,
@@ -2517,8 +2575,7 @@ public class RiverLayersLayerExporter
      * water was filled to, and only in columns that carving filled (it
      * remembers which), so it can't flood land.
      */
-    @Override
-    public List<Fixup> addFeatures(
+    private List<Fixup> addFeaturesTiming(
             Rectangle area,
             Rectangle exportedArea,
             MinecraftWorld minecraftWorld) {
@@ -2657,6 +2714,7 @@ public class RiverLayersLayerExporter
         if (riverColumns > 0) {
         }
 
+        removeSpikes(exportedArea, minecraftWorld);
         tidyWaterEdge(exportedArea, minecraftWorld);
         placeWaterfalls(exportedArea, minecraftWorld);
         replaceBedMaterials(area, exportedArea, minecraftWorld);
@@ -2976,6 +3034,131 @@ public class RiverLayersLayerExporter
             }
         }
 
+        tidyFallSides(exportedArea, world, cells);
+
+    }
+
+    /**
+     * The ground around a waterfall is wall. Water, or water held in a
+     * waterlogged shape, left in the cells around the sheet (up to three
+     * blocks away, in columns that are not the river's own) is a pocket of
+     * water in the wall: it is turned back into the wall's own block. The
+     * top of the fall is left alone, since the pool at its lip can reach
+     * beyond the river's columns, and so is everything below the fall.
+     */
+    private void tidyFallSides(Rectangle exportedArea,
+            MinecraftWorld world, java.util.List<int[]> cells) {
+
+        final int reach = 3;
+        // The highest cell of the fall in every column of it.
+        java.util.HashMap<Long, Integer> fallTop = new java.util.HashMap<>();
+
+        for (int[] cell : cells) {
+
+            long key = columnKey(cell[0], cell[1]);
+            Integer known = fallTop.get(key);
+
+            if (known == null || cell[2] > known) {
+                fallTop.put(key, cell[2]);
+            }
+        }
+
+        java.util.HashSet<String> done = new java.util.HashSet<>();
+
+        for (int[] cell : cells) {
+            for (int dx = -reach; dx <= reach; dx++) {
+                for (int dy = -reach; dy <= reach; dy++) {
+
+                    int px = cell[0] + dx;
+                    int py = cell[1] + dy;
+                    int pz = cell[2];
+
+                    if ((dx == 0 && dy == 0)
+                            || px < exportedArea.x || py < exportedArea.y
+                            || px >= exportedArea.x + exportedArea.width
+                            || py >= exportedArea.y + exportedArea.height
+                            || isRiverPainted(px, py)) {
+                        continue;
+                    }
+
+                    // Not the top of the fall.
+                    int top = Integer.MIN_VALUE;
+
+                    for (int ex = -reach; ex <= reach; ex++) {
+                        for (int ey = -reach; ey <= reach; ey++) {
+
+                            Integer t = fallTop.get(
+                                    columnKey(px + ex, py + ey));
+
+                            if (t != null && t > top) {
+                                top = t;
+                            }
+                        }
+                    }
+
+                    if (pz >= top) {
+                        continue;
+                    }
+
+                    if (!done.add(px + "," + py + "," + pz)) {
+                        continue;
+                    }
+
+                    Material here = world.getMaterialAt(px, py, pz);
+
+                    if (here == null || isAirBlock(here)) {
+                        continue;
+                    }
+
+                    if (isWaterBlock(here)) {
+
+                        Material filler = wallBlockBeside(world, px, py,
+                                pz);
+
+                        world.setMaterialAt(px, py, pz, filler != null
+                                ? filler : Material.get("minecraft:air"));
+                    } else if (isWaterlogged(here)) {
+                        world.setMaterialAt(px, py, pz,
+                                here.withProperty("waterlogged", "false"));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The full block of the wall around a cell, or null. */
+    private Material wallBlockBeside(MinecraftWorld world, int x, int y,
+            int z) {
+
+        int[][] sides = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0},
+                {0, 0, -1}, {0, 0, 1}, {2, 0, 0}, {-2, 0, 0}, {0, 2, 0},
+                {0, -2, 0}};
+
+        for (int[] side : sides) {
+
+            Material beside = world.getMaterialAt(x + side[0], y + side[1],
+                    z + side[2]);
+
+            if (beside == null || !isSolidBlock(beside)
+                    || isWaterBlock(beside) || isAirBlock(beside)
+                    || beside.name.startsWith("conquest:waterfall")) {
+                continue;
+            }
+
+            if (isShapeBlock(beside)) {
+                Material full = fullBlockOfStem(shapeStem(beside.name));
+
+                if (full != null) {
+                    return full;
+                }
+
+                continue;
+            }
+
+            return beside;
+        }
+
+        return null;
     }
 
     /** Blocks that can simply be overwritten: air and small plants. */
@@ -3281,7 +3464,10 @@ public class RiverLayersLayerExporter
                         Material beside = world.getMaterialAt(
                                 worldX + side[0], worldY + side[1], z);
 
-                        if (isWaterBlock(beside) && wet == null) {
+                        // Falling water is never copied: the wall would be
+                        // left with water in it beside the waterfall.
+                        if (isWaterBlock(beside) && wet == null
+                                && !isFallingWater(beside)) {
                             wet = beside;
                         }
                     }
@@ -3294,7 +3480,8 @@ public class RiverLayersLayerExporter
                     Material over = world.getMaterialAt(worldX, worldY,
                             z + 1);
 
-                    if (wet == null && isWaterBlock(over)) {
+                    if (wet == null && isWaterBlock(over)
+                            && !isFallingWater(over)) {
                         wet = over;
                     }
 
@@ -3372,7 +3559,7 @@ public class RiverLayersLayerExporter
                     }
 
                     String stem = shapeStem(block.name);
-                    Material full = Material.get("minecraft:" + stem);
+                    Material full = fullBlockOfStem(stem);
 
                     if (full == null) {
                         continue;
@@ -3619,6 +3806,21 @@ public class RiverLayersLayerExporter
             }
         }
 
+    }
+
+    /** Whether a block is falling water (level 8), as the waterfalls place it. */
+    private static boolean isFallingWater(Material material) {
+
+        if (material == null || material.equals(Material.WATER)) {
+            return false;
+        }
+
+        try {
+            return material.equals(Material.WATER.withProperty(
+                    Material.LEVEL, 8));
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private static boolean isWaterlogged(Material material) {
@@ -3875,7 +4077,7 @@ public class RiverLayersLayerExporter
                     }
 
                     if (full == null) {
-                        full = Material.get("minecraft:" + stem);
+                        full = fullBlockOfStem(stem);
                     }
 
                     if (full != null && !full.equals(block)) {
@@ -4055,6 +4257,171 @@ public class RiverLayersLayerExporter
             world.setMaterialAt(m[3], m[4], m[2], materials.get(i));
         }
 
+    }
+
+    /**
+     * Takes out single columns of ground that stick out of the cut beside
+     * the river: a column that stands three blocks or more above three of
+     * its four neighbours is a spike left by the cut, not a wall, and is
+     * lowered to the highest of its neighbours.
+     */
+    private void removeSpikes(Rectangle exportedArea, MinecraftWorld world) {
+
+        if (!cutIntoTerrain) {
+            return;
+        }
+
+        int minZ = world.getMinHeight();
+        int maxZ = world.getMaxHeight();
+        int w = exportedArea.width;
+        int h = exportedArea.height;
+        int[][] top = new int[w][h];
+        boolean[][] inCut = new boolean[w][h];
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+        for (int x = 0; x < w; x++) {
+            for (int y = 0; y < h; y++) {
+
+                int wx = exportedArea.x + x;
+                int wy = exportedArea.y + y;
+                top[x][y] = Integer.MIN_VALUE;
+
+                if (isRiverPainted(wx, wy) || isExistingWater(wx, wy)
+                        || !(cutHeights.containsKey(columnKey(wx, wy))
+                        || isNextToCut(wx, wy))) {
+                    continue;
+                }
+
+                float terrain = heightAt(wx, wy);
+
+                if (!Float.isFinite(terrain) || terrain == -Float.MAX_VALUE) {
+                    continue;
+                }
+
+                inCut[x][y] = true;
+            }
+        }
+
+        // The top of the ground in every column of the cut and the columns
+        // around it.
+        for (int x = 0; x < w; x++) {
+            for (int y = 0; y < h; y++) {
+
+                int wx = exportedArea.x + x;
+                int wy = exportedArea.y + y;
+                float terrain = heightAt(wx, wy);
+
+                if (!Float.isFinite(terrain) || terrain == -Float.MAX_VALUE) {
+                    continue;
+                }
+
+                boolean wanted = inCut[x][y];
+
+                for (int[] d : dirs) {
+                    int nx = x + d[0];
+                    int ny = y + d[1];
+                    wanted = wanted || (nx >= 0 && ny >= 0 && nx < w
+                            && ny < h && inCut[nx][ny]);
+                }
+
+                if (!wanted) {
+                    continue;
+                }
+
+                for (int z = Math.min(maxZ - 2, blockLevel(terrain) + 3);
+                        z >= Math.max(minZ + 1, blockLevel(terrain) - 90);
+                        z--) {
+
+                    Material block = world.getMaterialAt(wx, wy, z);
+
+                    if (block != null && !isReplaceable(block)) {
+                        top[x][y] = z;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (int pass = 0; pass < 3; pass++) {
+
+            java.util.List<int[]> lower = new java.util.ArrayList<>();
+
+            for (int x = 1; x < w - 1; x++) {
+                for (int y = 1; y < h - 1; y++) {
+
+                    if (!inCut[x][y] || top[x][y] == Integer.MIN_VALUE) {
+                        continue;
+                    }
+
+                    int below = 0;
+                    int highest = Integer.MIN_VALUE;
+
+                    for (int[] d : dirs) {
+
+                        int t = top[x + d[0]][y + d[1]];
+
+                        if (t == Integer.MIN_VALUE) {
+                            below = -10;
+                            break;
+                        }
+
+                        // Only the neighbours it stands out above count: a
+                        // fin standing out of the wall has the wall behind
+                        // it, which is higher, and is lowered to the
+                        // ground in front of it.
+                        if (t <= top[x][y] - 3) {
+                            below++;
+                            highest = Math.max(highest, t);
+                        }
+                    }
+
+                    if (below >= 3) {
+                        lower.add(new int[] {x, y, highest});
+                    }
+                }
+            }
+
+            if (lower.isEmpty()) {
+                break;
+            }
+
+            for (int[] c : lower) {
+
+                int wx = exportedArea.x + c[0];
+                int wy = exportedArea.y + c[1];
+                Material air = Material.get("minecraft:air");
+
+                for (int z = top[c[0]][c[1]]; z > c[2]; z--) {
+
+                    // Where the water of the river is beside it, the place
+                    // it stood is water, level with the river.
+                    Material fill = air;
+
+                    for (int[] d : dirs) {
+
+                        int nx = c[0] + d[0];
+                        int ny = c[1] + d[1];
+
+                        if (top[nx][ny] > c[2]) {
+                            continue;
+                        }
+
+                        Material beside = world.getMaterialAt(
+                                wx + d[0], wy + d[1], z);
+
+                        if (isWaterBlock(beside)
+                                && !isFallingWater(beside)) {
+                            fill = beside;
+                            break;
+                        }
+                    }
+
+                    world.setMaterialAt(wx, wy, z, fill);
+                }
+
+                top[c[0]][c[1]] = c[2];
+            }
+        }
     }
 
     /** One of the river's own materials, not the natural ground. */
@@ -6730,6 +7097,71 @@ public class RiverLayersLayerExporter
         return 8;
     }
 
+    /** Ground blocks that belong to the game itself, not to Conquest. */
+    private static final java.util.Set<String> VANILLA_STEMS =
+            new java.util.HashSet<>(java.util.Arrays.asList("stone",
+            "gravel", "sand", "red_sand", "dirt", "coarse_dirt", "podzol",
+            "mycelium", "grass_block", "rooted_dirt", "clay", "mud",
+            "cobblestone", "mossy_cobblestone", "andesite", "diorite",
+            "granite", "tuff", "calcite", "deepslate", "sandstone",
+            "red_sandstone", "terracotta", "basalt", "smooth_basalt",
+            "dripstone_block", "blackstone", "polished_blackstone",
+            "polished_blackstone_bricks", "snow_block", "packed_ice",
+            "ice", "netherrack", "end_stone", "bricks", "stone_bricks",
+            "smooth_stone", "obsidian", "bedrock", "moss_block"));
+
+    /**
+     * The full block a material's shapes are cut from. The river's own
+     * materials come first, since they carry the right name; otherwise a
+     * game block keeps the game's namespace and anything else (dark gray
+     * granite, limestone and the like) is Conquest's own.
+     */
+    private final ConcurrentHashMap<String, Material> fullBlocks =
+            new ConcurrentHashMap<>();
+
+    private Material fullBlockOfStem(String stem) {
+
+        Material known = fullBlocks.get(stem);
+
+        if (known == null) {
+            known = findFullBlockOfStem(stem);
+
+            if (known != null) {
+                fullBlocks.put(stem, known);
+            }
+        }
+
+        return known;
+    }
+
+    private Material findFullBlockOfStem(String stem) {
+
+        java.util.List<java.util.List<MaterialRule>> lists =
+                java.util.Arrays.asList(materialRules, bankRules);
+
+        for (java.util.List<MaterialRule> rules : lists) {
+            for (MaterialRule rule : rules) {
+
+                if (rule.getMaterial() == null) {
+                    continue;
+                }
+
+                for (int i = 0; i < 16; i++) {
+                    Material sample = rule.getMaterial().getMaterial(
+                            MATERIAL_SEED, i * 7, i * 13, i * 3);
+
+                    if (sample != null && !isShapeBlock(sample)
+                            && stem.equals(stemOf(sample))) {
+                        return sample;
+                    }
+                }
+            }
+        }
+
+        return Material.get((VANILLA_STEMS.contains(stem)
+                ? "minecraft:" : "conquest:") + stem);
+    }
+
     /**
      * The block a layer or slab is made of (conquest:blackstone_layer gives
      * conquest:blackstone's own layers back); any other block is its own.
@@ -6743,7 +7175,7 @@ public class RiverLayersLayerExporter
             String stem = name.substring("conquest:".length(),
                     name.lastIndexOf('_'));
             try {
-                return Material.get("minecraft:" + stem);
+                return fullBlockOfStem(stem);
             } catch (RuntimeException e) {
                 return block;
             }
@@ -8125,12 +8557,34 @@ public class RiverLayersLayerExporter
         byte known = last.cells[index];
 
         if (known == 0) {
-            known = dimension.getLayerValueAt(layer, x, y) > 0 ? (byte) 2
-                    : (byte) 1;
+            known = isPaintedOrGap(x, y) ? (byte) 2 : (byte) 1;
             last.cells[index] = known;
         }
 
         return known == 2;
+    }
+
+    /**
+     * Whether a column is painted, or is a gap in the paint: a single
+     * unpainted column (or a one column wide line of them) with paint on
+     * both opposite sides of it, or on three of its four sides. Gaps like
+     * that are brush misses, not terrain meant to stay in the river, and
+     * left alone they become pillars, fins and notches in the water.
+     */
+    private boolean isPaintedOrGap(int x, int y) {
+
+        if (dimension.getLayerValueAt(layer, x, y) > 0) {
+            return true;
+        }
+
+        boolean east = dimension.getLayerValueAt(layer, x + 1, y) > 0;
+        boolean west = dimension.getLayerValueAt(layer, x - 1, y) > 0;
+        boolean south = dimension.getLayerValueAt(layer, x, y + 1) > 0;
+        boolean north = dimension.getLayerValueAt(layer, x, y - 1) > 0;
+        int count = (east ? 1 : 0) + (west ? 1 : 0) + (south ? 1 : 0)
+                + (north ? 1 : 0);
+
+        return (east && west) || (north && south) || count >= 3;
     }
 
     /** The last tile of paint answers a thread used. */

@@ -8,7 +8,7 @@
 
     <groupId>org.riverlayers</groupId>
     <artifactId>BetterRivers</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <name>Better Rivers</name>
 
     <properties>
