@@ -26,7 +26,7 @@ The River layer settings dialog lists the Shape, Material, Terrain carving and C
 
 ### Bank layers
 
-![Bank layer settings dialog](bank-layer-settings-dialog.png)
+![Bank layer settings dialog](images/bank-layer-settings-dialog.png)
 
 ## Installing
 
